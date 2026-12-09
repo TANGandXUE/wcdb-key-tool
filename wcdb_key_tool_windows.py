@@ -782,26 +782,46 @@ def _save_results(db_files: list, salt_to_dbs: dict, key_map: dict, db_dir: str,
 # Config Detection（读微信本地 ini 配置定位数据目录）
 # ============================================================
 
+def _get_windows_documents_dir() -> str:
+    """获取 Windows 用户的“文档”目录（兼容重定向到非 C 盘的情况）。"""
+    if sys.platform == "win32":
+        try:
+            buf = ctypes.create_unicode_buffer(wt.MAX_PATH)
+            # CSIDL_PERSONAL = 5 (My Documents)
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
+                return buf.value
+        except Exception:
+            pass
+    return os.path.join(os.path.expanduser("~"), "Documents")
+
+
 def auto_detect_db_dir() -> str | None:
     """读取 %APPDATA%\\Tencent\\xwechat\\config\\*.ini 找到数据根目录，
-    再匹配 xwechat_files\\*\\db_storage。"""
+    再匹配 xwechat_files\\*\\db_storage（优先最近活跃的账号目录）。"""
     appdata = os.environ.get("APPDATA", "")
     config_dir = os.path.join(appdata, "Tencent", "xwechat", "config")
-    if not os.path.isdir(config_dir):
-        return None
+    default_docs = _get_windows_documents_dir()
+    fallback_docs = os.path.join(os.path.expanduser("~"), "Documents")
 
     data_roots: list[str] = []
-    for ini_file in glob.glob(os.path.join(config_dir, "*.ini")):
-        content = None
-        for enc in ("utf-8", "gbk"):
-            try:
-                with open(ini_file, "r", encoding=enc) as f:
-                    content = f.read(1024).strip()
-                break
-            except UnicodeDecodeError:
-                continue
-        if content and os.path.isdir(content):
-            data_roots.append(content)
+    if os.path.isdir(config_dir):
+        for ini_file in glob.glob(os.path.join(config_dir, "*.ini")):
+            content = None
+            for enc in ("utf-8", "gbk"):
+                try:
+                    with open(ini_file, "r", encoding=enc) as f:
+                        content = f.read(1024).strip()
+                    break
+                except UnicodeDecodeError:
+                    continue
+            if content == "MyDocument:":
+                content = default_docs
+            if content and os.path.isdir(content) and content not in data_roots:
+                data_roots.append(content)
+
+    for docs in (default_docs, fallback_docs):
+        if os.path.isdir(docs) and docs not in data_roots:
+            data_roots.append(docs)
 
     candidates: list[str] = []
     for root in data_roots:
@@ -809,7 +829,24 @@ def auto_detect_db_dir() -> str | None:
             if os.path.isdir(match) and match not in candidates:
                 candidates.append(match)
 
-    return candidates[0] if candidates else None
+    if not candidates:
+        return None
+
+    def _latest_db_mtime(db_storage: str) -> float:
+        latest = 0.0
+        for r, _dirs, files in os.walk(db_storage):
+            for name in files:
+                if name.endswith(".db") or name.endswith(".db-wal"):
+                    try:
+                        mt = os.path.getmtime(os.path.join(r, name))
+                        if mt > latest:
+                            latest = mt
+                    except OSError:
+                        pass
+        return latest
+
+    candidates.sort(key=_latest_db_mtime, reverse=True)
+    return candidates[0]
 
 
 # ============================================================
