@@ -1,0 +1,4 @@
+# Optional dependencies for Web media optimization and thumbnail generation.
+# Core DB key extraction, WAL merge decryption, and chat export require NO third-party packages
+# on Python 3.14+ (uses stdlib compression.zstd and OS native crypto libraries).
+Pillow>=10.0.0
