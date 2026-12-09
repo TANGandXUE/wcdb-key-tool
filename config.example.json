@@ -1,0 +1,37 @@
+{
+  "account_wxid": "",
+  "account_dir": "",
+  "db_dir": "",
+  "decrypted_dir": "decrypted",
+  "contact": {
+    "username": "",
+    "display_name": "ExampleContact"
+  },
+  "self_name": "我",
+  "peer_name": "",
+  "out_dir": "exports",
+  "day_cutoff": "04:00",
+  "session_gap_minutes": 30,
+  "merge_burst_seconds": 60,
+  "formats": [
+    "db",
+    "json",
+    "jsonl",
+    "md"
+  ],
+  "split_mode": "both",
+  "redact": "basic",
+  "with_stats": true,
+  "keep_raw_xml": false,
+  "export_images": true,
+  "export_voices": true,
+  "export_videos": true,
+  "wxgf_convert": "webp",
+  "voice_convert": "mp3",
+  "web_optimize": true,
+  "max_width": 1600,
+  "thumb_width": 480,
+  "webp_quality": 82,
+  "image_quality": "best",
+  "image_naming": "datetime"
+}
