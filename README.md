@@ -28,6 +28,14 @@ every existing tool that relies on `x'<hex>'` memory pattern scanning.
 - Linux: `wcdb_key_tool.py`
 - macOS: `wcdb_key_tool_macos.py`
 - Windows: `wcdb_key_tool_windows.py`
+- 共享模块: `wcdb_legacy_scan.py`（4.0.x 内存扫描 + HMAC 校验 + 数据库收集，三个平台共用）
+
+> 旧版微信 4.0.x 的内存扫描路径已抽成独立模块 `wcdb_legacy_scan.py`，三个平台脚本
+> 都从它导入 `verify_enc_key` / `collect_db_files` / `scan_hex_material`。需要单独
+> 只跑旧版路线时：
+> - Linux: `extract --legacy-scan`（不需要 GDB、不需要重新登录）
+> - macOS: `extract --legacy-only`（不进入 LLDB 捕获）
+> - Windows: `extract --legacy-only`（跳过 4.1+ runtime `Config.Cipher` 扫描）
 
 ## 核心原理 / How It Works
 
@@ -96,6 +104,11 @@ python3 wcdb_key_tool_windows.py extract --decrypt
 
 # Windows（研究性备用路线，非主路径）
 python3 wcdb_key_tool_windows.py capture-experimental
+
+# 只走微信 4.0.x 内存扫描（旧版专用，跳过新版本捕获流程）
+sudo python3 wcdb_key_tool.py extract --legacy-scan
+sudo python3 wcdb_key_tool_macos.py extract --legacy-only
+python3 wcdb_key_tool_windows.py extract --legacy-only
 ```
 
 首次提取都需要在微信里**退出登录再重新登录**一次（这是为了触发密钥的重新计算，
