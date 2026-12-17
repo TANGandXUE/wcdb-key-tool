@@ -8,6 +8,7 @@ Windows 微信数据库密钥提取工具。完整支持仍在进程内存里缓
 
 Usage:
     python3 wcdb_key_tool_windows.py extract              # 提取密钥（优先 runtime 扫描，老版本回退内存扫描）
+    python3 wcdb_key_tool_windows.py extract --legacy-only  # 只走微信 4.0.x 内存扫描
     python3 wcdb_key_tool_windows.py capture-experimental  # [研究性备用] 断点抓 passphrase
     python3 wcdb_key_tool_windows.py set-passphrase <64位hex>  # 手动填入已获取的 passphrase
     python3 wcdb_key_tool_windows.py decrypt               # 解密数据库
@@ -117,49 +118,20 @@ def aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
 
 
 # ============================================================
-# HMAC Verification（与 SQLCipher4 规范一致，跨平台通用）
+# Legacy 4.0.x memory scan + DB collection (shared module)
 # ============================================================
 
-def verify_enc_key(enc_key: bytes, db_page1: bytes) -> bool:
-    salt = db_page1[:SALT_SZ]
-    mac_salt = bytes(b ^ 0x3A for b in salt)
-    mac_key = hashlib.pbkdf2_hmac("sha512", enc_key, mac_salt, 2, dklen=KEY_SZ)
-    hmac_data = db_page1[SALT_SZ: PAGE_SZ - 80 + 16]
-    stored_hmac = db_page1[PAGE_SZ - 64: PAGE_SZ]
-    hm = hmac_mod.new(mac_key, hmac_data, hashlib.sha512)
-    hm.update(struct.pack("<I", 1))
-    return hm.digest() == stored_hmac
-
-
-# ============================================================
-# DB File Collection
-# ============================================================
-
-def collect_db_files(db_dir: str) -> tuple[list, dict]:
-    db_files: list = []
-    salt_to_dbs: dict[str, list[str]] = {}
-    for root, _dirs, files in os.walk(db_dir):
-        for name in files:
-            if not name.endswith(".db") or name.endswith("-wal") or name.endswith("-shm"):
-                continue
-            path = os.path.join(root, name)
-            size = os.path.getsize(path)
-            if size < PAGE_SZ:
-                continue
-            with open(path, "rb") as f:
-                page1 = f.read(PAGE_SZ)
-            rel = os.path.relpath(path, db_dir)
-            salt = page1[:SALT_SZ].hex()
-            db_files.append((rel, path, size, salt, page1))
-            salt_to_dbs.setdefault(salt, []).append(rel)
-    return db_files, salt_to_dbs
+from wcdb_legacy_scan import (  # noqa: E402
+    collect_db_files,
+    scan_hex_material,
+    verify_enc_key,
+)
 
 
 # ============================================================
 # 内存扫描（微信 4.0.x：raw key 仍以明文缓存在进程内存 —— 目前 Windows 唯一可用方案）
 # ============================================================
 
-_HEX_RE = re.compile(rb"x'([0-9a-fA-F]{64,192})'")
 WINDOWS_CONFIG_CIPHER_NAME = b"com.Tencent.WCDB.Config.Cipher"
 WINDOWS_CONFIG_XOR_MASK = bytes.fromhex(
     "d2c7442458020000004889442450488b"
@@ -422,11 +394,11 @@ def _scan_windows_v411_config_cipher(
     return stats
 
 
-def _scan_memory_raw_key(db_dir: str, keys_file: str) -> dict:
+def _scan_memory_raw_key(db_dir: str, keys_file: str, legacy_only: bool = False) -> dict:
     """提取 Windows 微信数据库密钥。
 
     先尝试 Windows 4.1+ 的只读 runtime Config.Cipher 扫描，再回退到老版本
-    raw key 内存扫描。
+    raw key 内存扫描（legacy_only=True 时只走后者）。
     """
     db_files, salt_to_dbs = collect_db_files(db_dir)
     if not db_files:
@@ -473,7 +445,7 @@ def _scan_memory_raw_key(db_dir: str, keys_file: str) -> dict:
     t0 = time.time()
 
     runtime_stats: list[dict] = []
-    for pid, _mem_kb in pids:
+    for pid, _mem_kb in ([] if legacy_only else pids):
         h = kernel32.OpenProcess(0x0010 | 0x0400, False, pid)
         if not h:
             _print(f"[WARN] 无法打开进程 PID={pid}，跳过（尝试以管理员身份运行）")
@@ -509,26 +481,16 @@ def _scan_memory_raw_key(db_dir: str, keys_file: str) -> dict:
             _print(f"[WARN] 无法打开进程 PID={pid}，跳过（尝试以管理员身份运行）")
             continue
         try:
-            for base, size in enum_regions(h):
-                if not remaining_salts:
-                    break
-                data = read_mem(h, base, size)
-                if not data:
-                    continue
-                for m in _HEX_RE.finditer(data):
-                    hex_str = m.group(1).decode()
-                    if len(hex_str) < 96:
-                        continue
-                    enc_key_hex, salt_hex = hex_str[:64], hex_str[64:96]
-                    if salt_hex not in remaining_salts:
-                        continue
-                    enc_key = bytes.fromhex(enc_key_hex)
-                    for rel, _path, _sz, s, page1 in db_files:
-                        if s == salt_hex and verify_enc_key(enc_key, page1):
-                            key_map[salt_hex] = enc_key_hex
-                            remaining_salts.discard(salt_hex)
-                            _print("  [FOUND] verified key material")
-                            break
+            scan_hex_material(
+                enum_regions(h),
+                lambda addr, size, _h=h: read_mem(_h, addr, size),
+                db_files,
+                salt_to_dbs,
+                key_map,
+                remaining_salts,
+                print_fn=_print,
+                prefix=" ",
+            )
         finally:
             kernel32.CloseHandle(h)
         if not remaining_salts:
@@ -959,7 +921,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
         _print("[!] 已保存的 passphrase 无效，改走内存扫描")
 
     # 第 2 级：内存扫描 raw key（仅对仍缓存明文密钥的微信版本有效）
-    _scan_memory_raw_key(db_dir, out_file)
+    _scan_memory_raw_key(db_dir, out_file, legacy_only=args.legacy_only)
     if args.decrypt:
         decrypt_all(db_dir, "decrypted", out_file)
 
@@ -1017,6 +979,8 @@ def main() -> None:
     extract_cmd.add_argument("--db-dir", help="微信 db_storage 目录（默认自动检测）")
     extract_cmd.add_argument("--output", default="all_keys.json")
     extract_cmd.add_argument("--decrypt", action="store_true")
+    extract_cmd.add_argument("--legacy-only", action="store_true",
+                             help="只走微信 4.0.x 内存扫描，跳过 4.1+ runtime Config.Cipher 扫描")
 
     capture_cmd = sub.add_parser(
         "capture-experimental",

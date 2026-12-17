@@ -6,6 +6,7 @@ macOS 微信数据库密钥提取工具。老版本走内存扫描，微信 4.1.
 
 Usage:
     sudo python3 wcdb_key_tool_macos.py extract          # 提取密钥（首次需要重新登录微信）
+    sudo python3 wcdb_key_tool_macos.py extract --legacy-only  # 只走微信 4.0.x 内存扫描
     sudo python3 wcdb_key_tool_macos.py decrypt           # 解密数据库
     sudo python3 wcdb_key_tool_macos.py extract --decrypt  # 提取 + 解密一步完成
 
@@ -97,56 +98,15 @@ def aes_cbc_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
 
 
 # ============================================================
-# HMAC Verification（与 SQLCipher4 规范一致，跨平台通用）
+# Legacy 4.0.x memory scan + DB collection (shared module)
 # ============================================================
 
-def verify_enc_key(enc_key: bytes, db_page1: bytes) -> bool:
-    """通过 HMAC-SHA512 校验 page 1 验证 enc_key 是否正确。
-
-    SQLCipher4 参数：
-    - MAC salt = DB salt XOR 0x3A
-    - MAC key = PBKDF2(enc_key, mac_salt, iterations=2, sha512, 32B)
-    - HMAC 范围: page1[16:4032]
-    - 存储的 HMAC: page1[4032:4096] (64B SHA512)
-    """
-    salt = db_page1[:SALT_SZ]
-    mac_salt = bytes(b ^ 0x3A for b in salt)
-    mac_key = hashlib.pbkdf2_hmac("sha512", enc_key, mac_salt, 2, dklen=KEY_SZ)
-    hmac_data = db_page1[SALT_SZ: PAGE_SZ - 80 + 16]
-    stored_hmac = db_page1[PAGE_SZ - 64: PAGE_SZ]
-    hm = hmac_mod.new(mac_key, hmac_data, hashlib.sha512)
-    hm.update(struct.pack("<I", 1))
-    return hm.digest() == stored_hmac
-
-
-# ============================================================
-# DB File Collection
-# ============================================================
-
-def collect_db_files(db_dir: str) -> tuple[list, dict]:
-    """遍历 db_dir 收集所有 .db 文件及其 salt。
-
-    Returns:
-        db_files: [(rel_path, abs_path, size, salt_hex, page1_bytes), ...]
-        salt_to_dbs: {salt_hex: [rel_path, ...]}
-    """
-    db_files: list = []
-    salt_to_dbs: dict[str, list[str]] = {}
-    for root, _dirs, files in os.walk(db_dir):
-        for name in files:
-            if not name.endswith(".db") or name.endswith("-wal") or name.endswith("-shm"):
-                continue
-            path = os.path.join(root, name)
-            size = os.path.getsize(path)
-            if size < PAGE_SZ:
-                continue
-            with open(path, "rb") as f:
-                page1 = f.read(PAGE_SZ)
-            rel = os.path.relpath(path, db_dir)
-            salt = page1[:SALT_SZ].hex()
-            db_files.append((rel, path, size, salt, page1))
-            salt_to_dbs.setdefault(salt, []).append(rel)
-    return db_files, salt_to_dbs
+from wcdb_legacy_scan import (  # noqa: E402
+    collect_db_files,
+    pending_salts,
+    scan_hex_material,
+    verify_enc_key,
+)
 
 
 # ============================================================
@@ -160,8 +120,6 @@ KERN_SUCCESS = 0
 VM_REGION_BASIC_INFO_64 = 9
 VM_REGION_BASIC_INFO_COUNT_64 = 9
 VM_PROT_READ = 0x01
-
-_WECHAT_KEY_PATTERN = re.compile(rb"x'([0-9a-f]{96})'")
 
 
 class vm_region_basic_info_64(ctypes.Structure):
@@ -255,9 +213,11 @@ def _find_pids(process_name: str) -> list[int]:
         return []
 
 
-def _scan_memory_raw_key(db_dir: str, keys_file: str) -> dict:
+def _scan_memory_raw_key(db_dir: str, keys_file: str, db_files: list | None = None,
+                         salt_to_dbs: dict | None = None) -> dict:
     """扫描微信进程内存，匹配 x'<64hex_enc_key><32hex_salt>' 明文密钥模式（微信 4.0.x）。"""
-    db_files, salt_to_dbs = collect_db_files(db_dir)
+    if db_files is None or salt_to_dbs is None:
+        db_files, salt_to_dbs = collect_db_files(db_dir)
     if not db_files:
         raise RuntimeError(f"在 {db_dir} 未找到可解密的 .db 文件")
 
@@ -269,7 +229,7 @@ def _scan_memory_raw_key(db_dir: str, keys_file: str) -> dict:
     _print(f"找到微信进程: {pids}")
 
     key_map: dict[str, str] = {}
-    remaining_salts = set(salt_to_dbs.keys())
+    remaining_salts = pending_salts(salt_to_dbs, key_map)
     task_ok_count = 0
     t0 = time.time()
 
@@ -288,24 +248,16 @@ def _scan_memory_raw_key(db_dir: str, keys_file: str) -> dict:
         total_mb = sum(s for _, s in regions) / 1024 / 1024
         _print(f"  {len(regions)} 个区域, {total_mb:.0f}MB")
 
-        for base, size in regions:
-            if not remaining_salts:
-                break
-            data = _read_memory(task, base, size)
-            if not data:
-                continue
-            for m in _WECHAT_KEY_PATTERN.finditer(data):
-                hex_str = m.group(1).decode()
-                enc_key_hex, salt_hex = hex_str[:64], hex_str[64:]
-                if salt_hex not in remaining_salts:
-                    continue
-                enc_key = bytes.fromhex(enc_key_hex)
-                for rel, _path, _sz, s, page1 in db_files:
-                    if s == salt_hex and verify_enc_key(enc_key, page1):
-                        key_map[salt_hex] = enc_key_hex
-                        remaining_salts.discard(salt_hex)
-                        _print(f"  [FOUND] salt={salt_hex} enc_key={enc_key_hex}")
-                        break
+        scan_hex_material(
+            regions,
+            lambda addr, size, _task=task: _read_memory(_task, addr, size),
+            db_files,
+            salt_to_dbs,
+            key_map,
+            remaining_salts,
+            print_fn=_print,
+            prefix=" ",
+        )
 
     _print(f"\n扫描完成: {time.time() - t0:.1f}s, {len(pids)} 个进程")
 
@@ -732,7 +684,7 @@ def cmd_extract(args: argparse.Namespace) -> None:
 
     # === 第 3 级：内存扫描 raw key（微信 4.0.x）===
     try:
-        _scan_memory_raw_key(db_dir, out_file)
+        _scan_memory_raw_key(db_dir, out_file, db_files, salt_to_dbs)
         if args.decrypt:
             decrypt_all(db_dir, "decrypted", out_file)
         return
@@ -740,6 +692,9 @@ def cmd_extract(args: argparse.Namespace) -> None:
         _print(f"[ERROR] {e}")
         sys.exit(1)
     except KeysNotFoundError:
+        if args.legacy_only:
+            _print("[ERROR] --legacy-only 未找到密钥（微信应为 4.1.10+，不再缓存明文密钥）")
+            sys.exit(1)
         _print("[*] 内存里没有明文密钥，微信应该是 4.1.10+ 版本，需要用 LLDB 抓 passphrase")
 
     # === 第 4 级：LLDB 断点捕获 passphrase ===
@@ -800,6 +755,8 @@ def main() -> None:
     extract_cmd.add_argument("--db-dir", help="微信 db_storage 目录（默认自动检测）")
     extract_cmd.add_argument("--output", default="all_keys.json")
     extract_cmd.add_argument("--decrypt", action="store_true")
+    extract_cmd.add_argument("--legacy-only", action="store_true",
+                             help="只走微信 4.0.x 内存扫描，不进入 LLDB 捕获流程")
     extract_cmd.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT)
 
     decrypt_cmd = sub.add_parser("decrypt", help="解密数据库（需要已有密钥文件）")
