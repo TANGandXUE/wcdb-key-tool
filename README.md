@@ -29,6 +29,7 @@ every existing tool that relies on `x'<hex>'` memory pattern scanning.
 - macOS: `wcdb_key_tool_macos.py`
 - Windows: `wcdb_key_tool_windows.py`
 - 共享模块: `wcdb_legacy_scan.py`（4.0.x 内存扫描 + HMAC 校验 + 数据库收集，三个平台共用）
+- 导出（可选）: `wcdb_chat_export.py`（把解密后的库导出成带发言人、时间的 HTML / CSV / Markdown，见下文「导出可读聊天记录」）
 
 > 旧版微信 4.0.x 的内存扫描路径已抽成独立模块 `wcdb_legacy_scan.py`，三个平台脚本
 > 都从它导入 `verify_enc_key` / `collect_db_files` / `scan_hex_material`。需要单独
@@ -113,6 +114,29 @@ python3 wcdb_key_tool_windows.py extract --legacy-only
 
 首次提取都需要在微信里**退出登录再重新登录**一次（这是为了触发密钥的重新计算，
 断点才有机会命中）；抓到的 passphrase 会缓存下来，之后就不用重复这一步了。
+
+## 导出可读聊天记录 / Chat Export（可选）
+
+`extract --decrypt` 得到的是解密后的 SQLite 库，直接打开还是二进制。仓库自带
+`wcdb_chat_export.py`（跨平台，等价于独立仓库
+[wechat4-chat-export](https://github.com/songofcrossbow/wechat4-chat-export)），
+把指定联系人的**单聊**记录导出成带「发言人 + 时间」的 HTML / CSV / Markdown：
+
+```bash
+# 1) 先按上面任一命令解密，得到 decrypted/ 目录
+python3 wcdb_key_tool_windows.py extract --decrypt
+
+# 2) 导出与某个联系人的单聊（--contact 填对方备注名 / 昵称）
+python3 wcdb_chat_export.py --db-storage decrypted --contact "对方备注名" --outdir exported
+```
+
+输出 `exported/<备注名>_聊天记录.{html,csv,md}`。要点：
+
+- 图片 / 表情 / 语音 / 视频 / 文件只保留 `[图片]` `[表情]` 等占位记录，不导出原文件
+- 引用回复会带出被引用的人与原话；链接 / 分享 / 红包保留标题与摘要；撤回等系统消息照常显示
+- 自动合并多个 `message_*.db` 分片、按时间排序；只读，不改数据库
+- 消息正文若是 zstd 压缩的，需要 `pip install zstandard`（没装时遇到压缩消息会明确提示）
+- 找不到联系人时先用 `--list-contacts` 看本机备注名
 
 ## Windows 新版：runtime Config.Cipher 扫描
 
